@@ -1,9 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- 按键震动反馈。没有它 vibration 插件在真机上会被系统静默拒绝。 -->
     <uses-permission android:name="android.permission.VIBRATE"/>
-    <!-- 读通讯录，只为在假来电上显示真实姓名。只读，不写。
-         注意这里**没有** INTERNET —— 这个 App 无法把任何数据发出去。 -->
+    <!-- 读通讯录，只为在假来电上显示真实姓名。只读，不写。 -->
     <uses-permission android:name="android.permission.READ_CONTACTS"/>
+    <!-- 抖音网页版需要联网。注意：只有「抖音」这一屏的 WebView 会用到网络；
+         其余功能（短信、通讯录、假来电、游戏等）仍然完全离线。
+         通讯录数据不会联网，也从未上传。 -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="Nokia"
         android:name="${applicationName}"

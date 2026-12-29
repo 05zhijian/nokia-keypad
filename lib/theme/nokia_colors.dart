@@ -21,6 +21,14 @@ abstract final class NokiaColors {
   /// LCD 关闭时的底色。
   static const lcdOff = Color(0xFF798238);
 
+  /// 按对比度档位（1-5）取 LCD 墨色。5 档就是原本的 [lcdInk]，
+  /// 往下降等于把墨色调淡（半透明叠在屏色上），像老式液晶对比度电位器。
+  static Color lcdInkFor(int contrast) {
+    final level = contrast.clamp(1, 5);
+    if (level >= 5) return lcdInk;
+    return lcdInk.withValues(alpha: level / 5);
+  }
+
   /// 按键。上缘提亮、下缘压暗，靠这个做出塑料键的厚度。
   ///
   /// 调暗过一档：#2B2B2B 在真机上偏亮，和调暗后的屏幕不搭。

@@ -88,6 +88,13 @@ class PhoneBody extends StatelessWidget {
                               softRight: lcd.softRight,
                               showEnvelope: lcd.showEnvelope,
                               capsLabel: lcd.capsLabel,
+                              contrast: lcd.contrast,
+                              showStatusBar: lcd.showStatusBar,
+                              homeItems: lcd.homeItems,
+                              homeSelected: lcd.homeSelected,
+                              webUrl: lcd.webUrl,
+                              webActionToken: lcd.webActionToken,
+                              webAction: lcd.webAction,
                             )
                           : _PoweredOffScreen(
                               width: screenRect.width,

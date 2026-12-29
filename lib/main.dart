@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -8,7 +10,9 @@ import 'contacts/device_contacts_source.dart';
 import 'haptics/haptics.dart';
 import 'model/nokia_key.dart';
 import 'state/phone_controller.dart';
+import 'state/phone_state.dart';
 import 'theme/nokia_colors.dart';
+import 'utils/pixel_font.dart';
 import 'widgets/phone_body.dart';
 
 Future<void> main() async {
@@ -57,37 +61,71 @@ class _PhonePageState extends State<_PhonePage> {
   final _controller = PhoneController(
     contactsSource: const DeviceContactsSource(),
   );
-  bool _booted = false;
+
+  /// LCD 是否已经通电（亮起背光）。
+  bool _screenOn = false;
+
+  /// 开机 logo 至少显示这么久。
+  bool _logoElapsed = false;
+
+  /// 音频引擎是否已初始化完。
+  bool _audioReady = false;
+
+  /// 开机画面是否结束，结束后才显示控制器内容。
+  bool _bootDone = false;
+  Timer? _bootTimer;
 
   @override
   void initState() {
     super.initState();
+    // 第一帧之后立刻给屏幕上电，显示 NOKIA logo 开机画面。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() => _screenOn = true);
+    });
+    _bootTimer = Timer(const Duration(milliseconds: 1600), () {
+      _logoElapsed = true;
+      _maybeFinishBoot();
+    });
     _boot();
   }
 
   @override
   void dispose() {
+    _bootTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }
 
-  /// 先把音频引擎拉起来再亮屏。
-  ///
-  /// 按键音必须提前合成好常驻内存（见 [NokiaAudio]），这个初始化有几百毫秒到
-  /// 一秒的开销。用它当「开机时间」，比亮着屏卡一下自然得多。
+  void _maybeFinishBoot() {
+    if (_bootDone || !_logoElapsed || !_audioReady || !mounted) return;
+    setState(() => _bootDone = true);
+  }
+
+  /// 先把音频引擎拉起来，同时让屏幕上那张 NOKIA logo 至少挂 1.6 秒——
+  /// 这就是这台机器的「开机时间」。
   Future<void> _boot() async {
     await _readVersion();
     try {
       await NokiaAudio.instance.init();
     } catch (error, stack) {
-      // 音频起不来不该让整个 App 打不开——先亮屏，按键只是没声音。
+      // 音频起不来不该让整个 App 打不开——先过开机画面，按键只是没声音。
       debugPrint('音频初始化失败：$error\n$stack');
     }
-    if (!mounted) return;
-    setState(() => _booted = true);
+    _audioReady = true;
+    _maybeFinishBoot();
+    unawaited(_playStartupChime());
   }
 
-  /// 读真实版本号给占位屏当构建标记用。
+  /// 开机提示音：C5 E5 G5 C6 四个上行音，听完就进系统。
+  Future<void> _playStartupChime() async {
+    if (!NokiaAudio.instance.isReady) return;
+    for (final midi in const [72, 76, 79, 84]) {
+      await NokiaAudio.instance.playNote(midi, durationMs: 220);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+
+  /// 读真实版本号给「关于手机」当构建标记用。
   ///
   /// 走 package_info 而不是在 Dart 里再写一个字面量：写死的话改了 pubspec
   /// 忘了改这里，手机上显示的版本就会骗人——而版本号恰恰是用来分辨包的工具。
@@ -126,12 +164,21 @@ class _PhonePageState extends State<_PhonePage> {
     return Scaffold(
       body: ListenableBuilder(
         listenable: _controller,
-        builder: (context, _) => PhoneBody(
-          screenOn: _booted,
-          content: _controller.content,
-          onKey: _handleKey,
-          onNavi: _controller.navi,
-        ),
+        builder: (context, _) {
+          final content = _bootDone
+              ? _controller.content
+              : LcdContent(
+                  grid: nokiaLogoGrid,
+                  showStatusBar: false,
+                  showEnvelope: false,
+                );
+          return PhoneBody(
+            screenOn: _screenOn,
+            content: content,
+            onKey: _handleKey,
+            onNavi: _controller.navi,
+          );
+        },
       ),
     );
   }

@@ -9,6 +9,9 @@ import 'package:vibration/vibration.dart';
 abstract final class NokiaHaptics {
   static bool _ready = false;
 
+  /// 设置里的「震动」开关。由控制器同步过来。
+  static bool enabled = true;
+
   static Future<void> init() async {
     try {
       _ready = await Vibration.hasVibrator();
@@ -19,6 +22,7 @@ abstract final class NokiaHaptics {
 
   /// 实体键那种短促的一下。诺基亚的震感是干脆的，不是「嗡」。
   static void keyPress() {
+    if (!enabled) return;
     if (_ready) {
       // 15ms 极短震动。振幅压到 128，太强会显得廉价。
       Vibration.vibrate(duration: 15, amplitude: 128).catchError((_) {});

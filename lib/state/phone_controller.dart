@@ -4,29 +4,54 @@ import 'package:flutter/foundation.dart';
 
 import '../audio/audio_engine.dart';
 import '../audio/nokia_tune.dart';
+import '../audio/ringtones.dart';
 import '../contacts/contacts_source.dart';
 import '../game/snake_game.dart';
+import '../haptics/haptics.dart';
+import '../model/home_app.dart';
 import '../model/navi.dart';
 import '../model/nokia_key.dart';
 import '../model/note_token.dart';
 import '../theme/nokia_metrics.dart';
 import '../utils/lcd_text.dart';
+import '../utils/pixel_font.dart';
+import 'call_log.dart';
+import 'calculator.dart';
+import 'phone_settings.dart';
 import 'phone_state.dart';
 import 'ringtone_composer.dart';
+import 'sms_message.dart';
 import 't9_input.dart';
 
 /// 界面状态机。
 ///
 /// 用一个**栈**建模诺基亚的层级导航：入栈 = 进入下一层，右软键出栈 = 返回。
 /// 栈空时就是待机层，此时右软键不再返回——这是诺基亚真实的行为。
+/// 待机之上第一步是点阵图标桌面（[HomeOpen]），各应用从桌面打开。
 class PhoneController extends ChangeNotifier {
   PhoneController({
     this.t9CommitDelay = const Duration(milliseconds: 900),
     this.callTickInterval = const Duration(seconds: 1),
     this.callConnectDelay = const Duration(seconds: 4),
     this.ringbackInterval = const Duration(seconds: 3),
+    this.stopwatchTick = const Duration(milliseconds: 100),
+    this.clockInterval = const Duration(seconds: 1),
+    this.screenSaverDelay = const Duration(seconds: 20),
+    this.snoozeDuration = const Duration(minutes: 5),
+    DateTime Function()? now,
     ContactsSource? contactsSource,
-  }) : contactsSource = contactsSource ?? const EmptyContactsSource();
+  })  : contactsSource = contactsSource ?? const EmptyContactsSource(),
+        _now = now ?? DateTime.now {
+    _inbox.add(SmsMessage(
+      sender: '讯息',
+      lines: inboxBody,
+      time: _now(),
+    ));
+    _lastActivity = _now();
+    NokiaAudio.instance.keyTonesEnabled = settings.keyTones;
+    NokiaHaptics.enabled = settings.vibration;
+    _clockTimer = Timer.periodic(clockInterval, (_) => tickClock());
+  }
 
   /// 连按同一个键多久算一个字母结束，超过就落定。真机约 1 秒。
   final Duration t9CommitDelay;
@@ -41,9 +66,28 @@ class PhoneController extends ChangeNotifier {
   /// 拨号时铃回音的间隔。
   final Duration ringbackInterval;
 
+  /// 秒表刷新间隔。
+  final Duration stopwatchTick;
+
+  /// 时钟 / 闹钟检查的节拍。
+  final Duration clockInterval;
+
+  /// 待机无操作多久进入时钟屏保。
+  final Duration screenSaverDelay;
+
+  /// 闹钟「稍后」推迟多久。
+  final Duration snoozeDuration;
+
+  /// 当前时间的来源。测试注入假时钟，就能确定性验证待机时钟、屏保、
+  /// 秒表和闹钟，不用真等。
+  final DateTime Function() _now;
+
   /// 通讯录数据源。默认是空实现——真机的那个要过系统权限与平台通道，
   /// 不该在测试里被碰到，由 main 注入。
   final ContactsSource contactsSource;
+
+  /// 设置。UI 改设置都走控制器提供的方法，方便同步到音频/触觉层。
+  final settings = PhoneSettings();
 
   /// 号码最多个位数，和真机一样有上限，免得一直按把屏幕撑爆。
   static const maxDialLength = 20;
@@ -65,8 +109,32 @@ class PhoneController extends ChangeNotifier {
   final _input = T9Input();
   final _composer = RingtoneComposer();
   final _snake = SnakeGame();
+  final _calculator = Calculator();
 
-  bool _hasUnread = true;
+  // ---- 短信 ----
+  final _inbox = <SmsMessage>[];
+  final _sent = <SentMessage>[];
+
+  // ---- 通话记录 ----
+  final _callLog = <CallEntry>[];
+  _ActiveCall? _activeCall;
+
+  // ---- 秒表 ----
+  Duration _swAccumulated = Duration.zero;
+  DateTime? _swStartedAt;
+  Timer? _stopwatchTimer;
+
+  // ---- 闹钟 ----
+  int? _alarmHour;
+  int? _alarmMinute;
+  bool _alarmEnabled = false;
+  DateTime? _alarmFiredOn;
+
+  // ---- 屏保 / 时钟 ----
+  Timer? _clockTimer;
+  late DateTime _lastActivity;
+  bool _screensaver = false;
+
   Timer? _t9Timer;
   Timer? _callTimer;
   Timer? _connectTimer;
@@ -82,7 +150,13 @@ class PhoneController extends ChangeNotifier {
 
   PhoneUiState get state => _stack.isEmpty ? _root : _stack.last;
 
-  bool get hasUnread => _hasUnread;
+  bool get hasUnread => _inbox.any((message) => !message.read);
+
+  List<SmsMessage> get inbox => List.unmodifiable(_inbox);
+
+  List<SentMessage> get sent => List.unmodifiable(_sent);
+
+  List<CallEntry> get callLog => List.unmodifiable(_callLog);
 
   T9Input get input => _input;
 
@@ -91,11 +165,29 @@ class PhoneController extends ChangeNotifier {
   /// 当前对局。暴露出来是为了让测试能直接断言棋盘状态。
   SnakeGame get snake => _snake;
 
+  Calculator get calculator => _calculator;
+
+  /// 屏保是否正在显示。
+  bool get screensaverOn => _screensaver;
+
   bool get isPlaying => _playing;
 
   int get callSeconds => _callSeconds;
 
-  /// 版本号，显示在占位屏上当构建标记。由 main 从 package_info 读进来，
+  int? get alarmHour => _alarmHour;
+  int? get alarmMinute => _alarmMinute;
+  bool get alarmEnabled => _alarmEnabled;
+
+  bool get stopwatchRunning => _swStartedAt != null;
+
+  /// 秒表已经走过的时间。走表按注入的时钟实时算，不靠 Tick 累加。
+  Duration get stopwatchElapsed =>
+      _swAccumulated +
+      (_swStartedAt == null
+          ? Duration.zero
+          : _now().difference(_swStartedAt!));
+
+  /// 版本号，显示在「关于手机」上当构建标记。由 main 从 package_info 读进来，
   /// 不在这里写死，免得和 pubspec 各存一份而走样。
   String get version => _version;
 
@@ -105,6 +197,9 @@ class PhoneController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Ringtone get _currentRingtone =>
+      ringtones[settings.ringtoneIndex.clamp(0, ringtones.length - 1)];
+
   @override
   void dispose() {
     _t9Timer?.cancel();
@@ -112,8 +207,73 @@ class PhoneController extends ChangeNotifier {
     _connectTimer?.cancel();
     _ringbackTimer?.cancel();
     _snakeTimer?.cancel();
+    _stopwatchTimer?.cancel();
+    _clockTimer?.cancel();
     _playToken++;
     super.dispose();
+  }
+
+  // ---- 时钟 / 屏保 / 闹钟节拍 ----
+
+  /// 时钟节拍：每分钟级别地刷新待机时钟，触发屏保，检查闹钟。
+  ///
+  /// 做成公开方法是为了让测试能拨假时钟后手动调用，不必真等一秒。
+  void tickClock() {
+    final now = _now();
+    if (state is Standby) {
+      if (settings.screenSaver &&
+          !_screensaver &&
+          now.difference(_lastActivity) >= screenSaverDelay) {
+        _screensaver = true;
+      }
+      notifyListeners();
+    }
+    _maybeRingAlarm(now);
+  }
+
+  /// 屏保亮着时，任何一次按键都只负责唤醒，不执行它原本的功能。
+  ///
+  /// 只在最顶层确实是待机时才算屏保：闹钟可能从屏保状态直接压到待机上响铃，
+  /// 那时按键该停闹钟，不该被屏保吃掉。
+  bool _wakeScreensaver() {
+    if (!_screensaver || state is! Standby) return false;
+    _screensaver = false;
+    _lastActivity = _now();
+    notifyListeners();
+    return true;
+  }
+
+  void _maybeRingAlarm(DateTime now) {
+    if (!_alarmEnabled) return;
+    final h = _alarmHour;
+    final m = _alarmMinute;
+    if (h == null || m == null) return;
+    if (now.hour != h || now.minute != m) return;
+    if (state is AlarmRinging) return;
+    final today = DateTime(now.year, now.month, now.day);
+    if (_alarmFiredOn == today) return;
+    _alarmFiredOn = today;
+    _screensaver = false;
+    _push(AlarmRinging(hour: h, minute: m));
+    unawaited(_playSequence(_currentRingtone.notes, loop: true));
+  }
+
+  void _stopAlarm() {
+    _alarmEnabled = false;
+    _screensaver = false;
+    _lastActivity = _now();
+    _stopPlayback();
+    if (state is AlarmRinging) _pop();
+  }
+
+  void _snoozeAlarm() {
+    final next = _now().add(snoozeDuration);
+    _alarmHour = next.hour;
+    _alarmMinute = next.minute;
+    _alarmEnabled = true;
+    _alarmFiredOn = null;
+    _stopPlayback();
+    if (state is AlarmRinging) _pop();
   }
 
   // ---- 栈操作 ----
@@ -126,6 +286,7 @@ class PhoneController extends ChangeNotifier {
   void _pop() {
     if (_stack.isEmpty) return;
     _stopSnake();
+    _stopStopwatch();
     _stopPlayback();
     _stack.removeLast();
     notifyListeners();
@@ -145,8 +306,14 @@ class PhoneController extends ChangeNotifier {
     _t9Timer?.cancel();
     _callTimer?.cancel();
     _callTimer = null;
+    _connectTimer?.cancel();
+    _connectTimer = null;
+    _ringbackTimer?.cancel();
+    _ringbackTimer = null;
     _callSeconds = 0;
+    _activeCall = null;
     _stopSnake();
+    _stopStopwatch();
     _stopPlayback();
     _stack.clear();
     notifyListeners();
@@ -156,15 +323,27 @@ class PhoneController extends ChangeNotifier {
 
   /// 左软键。语义随屏幕变化，由 [content] 给出的标签决定。
   void softLeft() {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
+
     switch (state) {
       case SmsNotification():
         // 读了就不再是未读，待机画面的信封随之熄灭。
         // 用「替换」而不是「入栈」：通知被正文顶掉，从正文返回时直接落到待机。
-        _hasUnread = false;
-        _replaceTop(const SmsView());
+        if (_inbox.isNotEmpty) _inbox.first.read = true;
+        _replaceTop(const SmsView(messageIndex: 0));
 
       case Standby():
-        _push(const MenuOpen(items: rootMenu));
+        _push(const HomeOpen());
+
+      case HomeOpen(:final selected):
+        _launchHomeApp(selected);
+
+      case SmsListOpen(:final selected):
+        if (selected < _inbox.length) _openInboxMessage(selected);
+
+      case SentListOpen(:final selected):
+        if (selected < _sent.length) _openSentMessage(selected);
 
       case Compose():
         _send();
@@ -196,6 +375,38 @@ class PhoneController extends ChangeNotifier {
       case MenuOpen(:final items, :final selected):
         _activate(items[selected]);
 
+      case CallLogOpen(:final selected):
+        if (selected < _callLog.length) _push(CallLogDetail(index: selected));
+
+      case CallLogDetail(:final index):
+        _redial(index);
+
+      case SettingsOpen(:final selected):
+        _activateSetting(selected);
+
+      case RingtoneSelectOpen(:final selected):
+        _chooseRingtone(selected);
+
+      case CalculatorOpen():
+        _calculator.equals();
+        notifyListeners();
+
+      case StopwatchOpen():
+        _toggleStopwatch();
+
+      case AlarmOpen(:final selected):
+        _activateAlarmRow(selected);
+
+      case AlarmEdit(:final digits):
+        _saveAlarm(digits);
+
+      case AlarmRinging():
+        _stopAlarm();
+
+      case DouyinOpen():
+        _douyinAction(WebAction.like);
+
+      case AboutOpen():
       case SmsView():
       case MessageSent():
       case InCall():
@@ -209,6 +420,9 @@ class PhoneController extends ChangeNotifier {
 
   /// 右软键。编辑态下它是「清除」，来电时是「拒接」，其余是诺基亚的「返回」。
   void softRight() {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
+
     switch (state) {
       case Compose():
         _input.backspace();
@@ -216,7 +430,6 @@ class PhoneController extends ChangeNotifier {
 
       case ComposerOpen():
         // 编辑态右软键也是「清除」——退掉最后落下的那个音符。
-        // 想整段重来就一路退，或从菜单重进「自己编」。
         _stopPlayback();
         _composer.backspace();
         notifyListeners();
@@ -237,7 +450,6 @@ class PhoneController extends ChangeNotifier {
           _replaceTop(
             DialerOpen(number: number.substring(0, number.length - 1)),
           );
-          notifyListeners();
         }
 
       case MessageSent():
@@ -248,11 +460,48 @@ class PhoneController extends ChangeNotifier {
         // 待机画面的右软键是「电话簿」。
         unawaited(openContacts());
 
+      case CalculatorOpen():
+        if (_calculator.isPristine) {
+          _pop();
+        } else {
+          _calculator.backspace();
+          notifyListeners();
+        }
+
+      case StopwatchOpen():
+        if (!stopwatchRunning && stopwatchElapsed == Duration.zero) {
+          _pop();
+        } else {
+          resetStopwatch();
+        }
+
+      case AlarmEdit(:final digits):
+        if (digits.isEmpty) {
+          _pop();
+        } else {
+          _replaceTop(
+            AlarmEdit(digits: digits.substring(0, digits.length - 1)),
+          );
+        }
+
+      case AlarmRinging():
+        _snoozeAlarm();
+
       case SmsNotification():
       case SmsView():
+      case SmsListOpen():
+      case SentListOpen():
       case MenuOpen():
+      case HomeOpen():
       case ContactsOpen():
       case SnakeOpen():
+      case CallLogOpen():
+      case CallLogDetail():
+      case SettingsOpen():
+      case RingtoneSelectOpen():
+      case AboutOpen():
+      case AlarmOpen():
+      case DouyinOpen():
       case NotImplemented():
         _pop();
     }
@@ -263,12 +512,16 @@ class PhoneController extends ChangeNotifier {
   /// 诺基亚上它也兼作「退出」，任何时候按都能回到待机——这是编辑态唯一的出路
   /// （右软键被「清除」占用了）。但在来电/通话时它的语义是「拒接」/「挂断」。
   void hangUp() {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
     switch (state) {
       case IncomingCall():
         rejectCall();
       case InCall():
       case Calling():
         endCall();
+      case AlarmRinging():
+        _stopAlarm();
       case CallEnded():
         _reset();
       default:
@@ -277,24 +530,57 @@ class PhoneController extends ChangeNotifier {
   }
 
   void navi(NaviDirection direction) {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
+
     switch (state) {
       case SmsNotification():
         if (direction == NaviDirection.select) softLeft();
 
       case Standby():
-        if (direction == NaviDirection.select) {
-          _push(const MenuOpen(items: rootMenu));
-        }
+        if (direction == NaviDirection.select) _push(const HomeOpen());
 
-      case SmsView(:final scroll):
+      case HomeOpen(:final selected):
+        _moveHome(selected, direction);
+
+      case SmsView(:final scroll, :final messageIndex, :final sent):
+        final view = SmsView(
+          scroll: scroll,
+          messageIndex: messageIndex,
+          sent: sent,
+        );
         switch (direction) {
           case NaviDirection.up || NaviDirection.left:
-            _replaceTop(SmsView(scroll: _clampScroll(scroll - 1)));
+            _replaceTop(SmsView(
+              scroll: _scrollFor(view, scroll - 1),
+              messageIndex: messageIndex,
+              sent: sent,
+            ));
           case NaviDirection.down || NaviDirection.right:
-            _replaceTop(SmsView(scroll: _clampScroll(scroll + 1)));
+            _replaceTop(SmsView(
+              scroll: _scrollFor(view, scroll + 1),
+              messageIndex: messageIndex,
+              sent: sent,
+            ));
           case NaviDirection.select:
             break;
         }
+
+      case SmsListOpen(:final selected):
+        _moveList(
+          direction,
+          selected,
+          _inbox.length,
+          (next) => _replaceTop(SmsListOpen(selected: next)),
+        );
+
+      case SentListOpen(:final selected):
+        _moveList(
+          direction,
+          selected,
+          _sent.length,
+          (next) => _replaceTop(SentListOpen(selected: next)),
+        );
 
       case MenuOpen(:final items, :final selected):
         switch (direction) {
@@ -353,6 +639,86 @@ class PhoneController extends ChangeNotifier {
             if (_snake.gameOver) startSnake();
         }
 
+      case CallLogOpen(:final selected):
+        _moveList(
+          direction,
+          selected,
+          _callLog.length,
+          (next) => _replaceTop(CallLogOpen(selected: next)),
+        );
+
+      case CallLogDetail(:final index):
+        if (direction == NaviDirection.select ||
+            direction == NaviDirection.left) {
+          _redial(index);
+        } else if (direction == NaviDirection.right) {
+          _pop();
+        }
+
+      case SettingsOpen(:final selected):
+        _moveList(
+          direction,
+          selected,
+          _settingsLabels().length,
+          (next) => _replaceTop(SettingsOpen(selected: next)),
+        );
+
+      case RingtoneSelectOpen(:final selected):
+        _moveList(
+          direction,
+          selected,
+          ringtones.length,
+          (next) => _replaceTop(RingtoneSelectOpen(selected: next)),
+        );
+
+      case AboutOpen():
+        if (direction == NaviDirection.right ||
+            direction == NaviDirection.left ||
+            direction == NaviDirection.select) {
+          _pop();
+        }
+
+      case CalculatorOpen():
+        switch (direction) {
+          case NaviDirection.up || NaviDirection.down:
+            _calculator.cycleOperator();
+            notifyListeners();
+          case NaviDirection.select:
+            _calculator.equals();
+            notifyListeners();
+          case NaviDirection.left || NaviDirection.right:
+            break;
+        }
+
+      case StopwatchOpen():
+        if (direction == NaviDirection.select) _toggleStopwatch();
+
+      case AlarmOpen(:final selected):
+        _moveList(
+          direction,
+          selected,
+          2,
+          (next) => _replaceTop(AlarmOpen(selected: next)),
+        );
+
+      case AlarmEdit(:final digits):
+        if (direction == NaviDirection.select) _saveAlarm(digits);
+
+      case AlarmRinging():
+        if (direction == NaviDirection.select) _stopAlarm();
+
+      case DouyinOpen():
+        switch (direction) {
+          case NaviDirection.up:
+            _douyinAction(WebAction.prev);
+          case NaviDirection.down:
+            _douyinAction(WebAction.next);
+          case NaviDirection.select:
+            _douyinAction(WebAction.like);
+          case NaviDirection.left || NaviDirection.right:
+            break;
+        }
+
       case MessageSent():
       case IncomingCall():
       case InCall():
@@ -363,8 +729,11 @@ class PhoneController extends ChangeNotifier {
     }
   }
 
-  /// 数字键。在编辑态、铃声编辑器、来电里语义不同。
+  /// 数字键。在编辑态、铃声编辑器、拨号、计算器、闹钟、抖音里语义不同。
   void digit(NokiaKey key) {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
+
     switch (state) {
       case Compose():
         _input.press(key);
@@ -390,11 +759,24 @@ class PhoneController extends ChangeNotifier {
         // 号码有长度上限，和真机一样——一直按下去不该把屏幕撑爆。
         if (char == null || number.length >= maxDialLength) break;
         _replaceTop(DialerOpen(number: number + char));
-        notifyListeners();
+
+      case CalculatorOpen():
+        _calculatorKey(key);
+
+      case AlarmEdit(:final digits):
+        final d = _singleDigit(key);
+        if (d == null || digits.length >= 4) break;
+        _replaceTop(AlarmEdit(digits: '$digits$d'));
+
+      case DouyinOpen():
+        _douyinKey(key);
 
       case SmsNotification():
       case Standby():
+      case HomeOpen():
       case SmsView():
+      case SmsListOpen():
+      case SentListOpen():
       case MenuOpen():
       case MessageSent():
       case NotImplemented():
@@ -402,12 +784,124 @@ class PhoneController extends ChangeNotifier {
       case InCall():
       case Calling():
       case ContactsOpen():
+      case CallLogOpen():
+      case CallLogDetail():
+      case SettingsOpen():
+      case RingtoneSelectOpen():
+      case AboutOpen():
+      case StopwatchOpen():
+      case AlarmOpen():
+      case AlarmRinging():
+      case CallEnded():
         // 通话中按数字键也有 DTMF 音——那是按键本身发的，见 NokiaKeyButton，
         // 不需要这里再做什么，但也不该改变屏幕。
         break;
-      case CallEnded():
-        break;
     }
+  }
+
+  // ---- 桌面 ----
+
+  /// 桌面九宫格移动。3 列，上下左右到边就绕回另一头。
+  void _moveHome(int selected, NaviDirection direction) {
+    switch (direction) {
+      case NaviDirection.select:
+        _launchHomeApp(selected);
+      case NaviDirection.up:
+      case NaviDirection.down:
+      case NaviDirection.left:
+      case NaviDirection.right:
+        const cols = 3;
+        final count = homeApps.length;
+        final rows = (count + cols - 1) ~/ cols;
+        final row = selected ~/ cols;
+        final col = selected % cols;
+        final next = switch (direction) {
+          NaviDirection.up => ((row - 1 + rows) % rows) * cols + col,
+          NaviDirection.down => ((row + 1) % rows) * cols + col,
+          NaviDirection.left => row * cols + (col - 1 + cols) % cols,
+          NaviDirection.right => row * cols + (col + 1) % cols,
+          NaviDirection.select => selected,
+        };
+        _replaceTop(HomeOpen(selected: next.clamp(0, count - 1)));
+    }
+  }
+
+  void _launchHomeApp(int index) {
+    if (index < 0 || index >= homeApps.length) return;
+    switch (homeApps[index].icon) {
+      case HomeIcon.phone:
+        openDialer();
+      case HomeIcon.messages:
+        _push(const MenuOpen(items: messagesMenu));
+      case HomeIcon.contacts:
+        unawaited(openContacts());
+      case HomeIcon.douyin:
+        _push(const DouyinOpen());
+      case HomeIcon.game:
+        startSnake();
+      case HomeIcon.ringtone:
+        _push(const MenuOpen(items: ringtoneMenu));
+      case HomeIcon.tools:
+        _push(const MenuOpen(items: toolsMenu));
+      case HomeIcon.callLog:
+        _push(const CallLogOpen());
+      case HomeIcon.settings:
+        _push(const SettingsOpen());
+    }
+  }
+
+  /// 列表类屏幕通用的上下选择。选中项循环，左右键/中键做事，右键返回。
+  void _moveList(
+    NaviDirection direction,
+    int selected,
+    int length,
+    void Function(int next) onMove,
+  ) {
+    switch (direction) {
+      case NaviDirection.up:
+        if (length > 0) onMove(_wrap(selected - 1, length));
+      case NaviDirection.down:
+        if (length > 0) onMove(_wrap(selected + 1, length));
+      case NaviDirection.select || NaviDirection.left:
+        softLeft();
+      case NaviDirection.right:
+        _pop();
+    }
+  }
+
+  // ---- 短信 ----
+
+  void _openInboxMessage(int index) {
+    if (index < 0 || index >= _inbox.length) return;
+    _inbox[index].read = true;
+    _push(SmsView(messageIndex: index));
+  }
+
+  void _openSentMessage(int index) {
+    if (index < 0 || index >= _sent.length) return;
+    _push(SmsView(messageIndex: index, sent: true));
+  }
+
+  List<String> _linesForSms(SmsView view) {
+    if (view.sent) {
+      if (view.messageIndex < 0 || view.messageIndex >= _sent.length) {
+        return const [];
+      }
+      return wrapForLcd(
+        _sent[view.messageIndex].text,
+        columns: lcdColumns,
+      );
+    }
+    if (view.messageIndex < 0 || view.messageIndex >= _inbox.length) {
+      return const [];
+    }
+    return _inbox[view.messageIndex].lines;
+  }
+
+  int _scrollFor(SmsView view, int next) {
+    final max = _linesForSms(view).length - 1;
+    if (max < 0) return 0;
+    return next.clamp(0, max);
   }
 
   // ---- 通讯录与假来电 ----
@@ -417,6 +911,8 @@ class PhoneController extends ChangeNotifier {
   /// 异步放在这里而不是 UI 层：读通讯录要过权限弹窗，可能几秒才回来，
   /// 期间界面得先有东西显示。
   Future<void> openContacts() async {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
     _push(const ContactsOpen());
     final result = await contactsSource.load();
     // 读的过程中用户可能已经退出去了，这时不要再改屏幕。
@@ -428,40 +924,77 @@ class PhoneController extends ChangeNotifier {
   void startFakeCall({required String callerName}) {
     _callSeconds = 0;
     _push(IncomingCall(callerName: callerName));
-    unawaited(_playSequence(nokiaTune(), loop: true));
+    unawaited(_playSequence(_currentRingtone.notes, loop: true));
   }
 
   /// 接听（绿键 / 左软键）。铃音停，开始计时。
   void answerCall() {
-    if (state is! IncomingCall) return;
+    final current = state;
+    if (current is! IncomingCall) return;
     _stopPlayback();
+    _activeCall = _ActiveCall(
+      label: current.callerName,
+      number: null,
+      kind: CallKind.incoming,
+    );
     _beginCall();
   }
 
-  /// 拒接（红键 / 右软键）。铃音停，直接回待机。
+  /// 拒接（红键 / 右软键）。铃音停，记一条未接，直接回待机。
   void rejectCall() {
-    if (state is! IncomingCall) return;
+    final current = state;
+    if (current is! IncomingCall) return;
+    _recordCall(CallEntry(
+      label: current.callerName,
+      kind: CallKind.missed,
+      time: _now(),
+    ));
     _reset();
   }
 
   /// 挂断（红键 / 右软键）。通话中停表并显示时长；呼叫中则是取消呼叫。
   void endCall() {
-    switch (state) {
+    final current = state;
+    switch (current) {
       case InCall():
+        final active = _activeCall;
+        if (active != null) {
+          _recordCall(CallEntry(
+            label: active.label,
+            number: active.number,
+            kind: active.kind,
+            time: _now(),
+            seconds: _callSeconds,
+          ));
+        }
+        _activeCall = null;
         _callTimer?.cancel();
         _callTimer = null;
         _stopPlayback();
-        _replaceTop(CallEnded(seconds: _callSeconds));
+        final seconds = _callSeconds;
         _callSeconds = 0;
+        _replaceTop(CallEnded(seconds: seconds));
 
-      case Calling():
+      case Calling(:final number):
+        _recordCall(CallEntry(
+          label: number,
+          number: number,
+          kind: CallKind.outgoing,
+          time: _now(),
+        ));
         _stopRingback();
         _connectTimer?.cancel();
+        _connectTimer = null;
         _reset();
 
       default:
         break;
     }
+  }
+
+  void _recordCall(CallEntry entry) {
+    _callLog.insert(0, entry);
+    if (_callLog.length > 30) _callLog.removeRange(30, _callLog.length);
   }
 
   /// 接通：从这一刻起开始计时。来电接听和拨出接通走的是同一条路。
@@ -476,10 +1009,23 @@ class PhoneController extends ChangeNotifier {
     _replaceTop(const InCall());
   }
 
+  /// 从通话记录回拨：有号码就直接拨，只有名字的（假来电）就再让对方打来。
+  void _redial(int index) {
+    if (index < 0 || index >= _callLog.length) return;
+    final entry = _callLog[index];
+    if (entry.number != null) {
+      _startOutgoing(entry.number!);
+    } else {
+      startFakeCall(callerName: entry.label);
+    }
+  }
+
   // ---- 模拟拨号 ----
 
-  /// 绿键。来电时是接听，待机时打开拨号盘，拨号盘里是拨出。
+  /// 绿键。来电时是接听，待机/桌面时打开拨号盘，拨号盘里是拨出。
   void greenKey() {
+    if (_wakeScreensaver()) return;
+    _lastActivity = _now();
     switch (state) {
       case IncomingCall():
         answerCall();
@@ -487,6 +1033,10 @@ class PhoneController extends ChangeNotifier {
         placeCall();
       case Standby():
         openDialer();
+      case HomeOpen():
+        openDialer();
+      case DouyinOpen():
+        _douyinAction(WebAction.togglePlay);
       default:
         // 其余屏幕（菜单、编辑、通话中……）绿键没有动作。
         break;
@@ -499,8 +1049,11 @@ class PhoneController extends ChangeNotifier {
   void placeCall() {
     final current = state;
     if (current is! DialerOpen || current.number.isEmpty) return;
+    _startOutgoing(current.number);
+  }
 
-    _replaceTop(Calling(number: current.number));
+  void _startOutgoing(String number) {
+    _replaceTop(Calling(number: number));
     _startRingback();
 
     _connectTimer?.cancel();
@@ -508,6 +1061,11 @@ class PhoneController extends ChangeNotifier {
       // 等的过程中用户可能已经挂断了。
       if (state is! Calling) return;
       _stopRingback();
+      _activeCall = _ActiveCall(
+        label: number,
+        number: number,
+        kind: CallKind.outgoing,
+      );
       _beginCall();
     });
   }
@@ -538,6 +1096,187 @@ class PhoneController extends ChangeNotifier {
 
   static const _ringbackMidi = 69; // A4 = 440Hz
   static const _ringbackToneMs = 1000;
+
+  // ---- 设置 ----
+
+  List<String> _settingsLabels() => [
+        '铃声 ${_currentRingtone.name}',
+        '按键音 ${_onOff(settings.keyTones)}',
+        '震动 ${_onOff(settings.vibration)}',
+        '屏保 ${_onOff(settings.screenSaver)}',
+        '对比度 ${settings.contrast}/5',
+        '关于手机',
+      ];
+
+  String _onOff(bool value) => value ? '开' : '关';
+
+  void _activateSetting(int index) {
+    switch (index) {
+      case 0:
+        _push(RingtoneSelectOpen(selected: settings.ringtoneIndex));
+      case 1:
+        settings.keyTones = !settings.keyTones;
+        NokiaAudio.instance.keyTonesEnabled = settings.keyTones;
+        notifyListeners();
+      case 2:
+        settings.vibration = !settings.vibration;
+        NokiaHaptics.enabled = settings.vibration;
+        notifyListeners();
+      case 3:
+        settings.screenSaver = !settings.screenSaver;
+        if (!settings.screenSaver) _screensaver = false;
+        notifyListeners();
+      case 4:
+        settings.contrast = settings.contrast <= 1 ? 5 : settings.contrast - 1;
+        notifyListeners();
+      case 5:
+        _push(const AboutOpen());
+    }
+  }
+
+  void _chooseRingtone(int index) {
+    if (index < 0 || index >= ringtones.length) return;
+    settings.ringtoneIndex = index;
+    _pop();
+    // 选完直接试听一遍，不喜欢可以再进去换。
+    unawaited(_playSequence(ringtones[index].notes));
+  }
+
+  // ---- 秒表 ----
+
+  void _toggleStopwatch() {
+    if (stopwatchRunning) {
+      _swAccumulated = stopwatchElapsed;
+      _swStartedAt = null;
+      _stopwatchTimer?.cancel();
+      _stopwatchTimer = null;
+    } else {
+      _swStartedAt = _now();
+      _stopwatchTimer?.cancel();
+      _stopwatchTimer = Timer.periodic(stopwatchTick, (_) {
+        if (stopwatchRunning) notifyListeners();
+      });
+    }
+    notifyListeners();
+  }
+
+  void resetStopwatch() {
+    _stopwatchTimer?.cancel();
+    _stopwatchTimer = null;
+    _swStartedAt = null;
+    _swAccumulated = Duration.zero;
+    notifyListeners();
+  }
+
+  void _stopStopwatch() {
+    _stopwatchTimer?.cancel();
+    _stopwatchTimer = null;
+    _swStartedAt = null;
+    _swAccumulated = Duration.zero;
+  }
+
+  // ---- 闹钟 ----
+
+  bool _alarmDigitsValid(String digits) {
+    if (digits.length != 4) return false;
+    final h = int.parse(digits.substring(0, 2));
+    final m = int.parse(digits.substring(2));
+    return h >= 0 && h < 24 && m >= 0 && m < 60;
+  }
+
+  String _alarmPretty(String digits) {
+    if (digits.length <= 2) return digits;
+    return '${digits.substring(0, 2)}:${digits.substring(2)}';
+  }
+
+  String _alarmSummary() {
+    final h = _alarmHour;
+    final m = _alarmMinute;
+    if (h == null || m == null) return '闹钟 未设置';
+    final hh = h.toString().padLeft(2, '0');
+    final mm = m.toString().padLeft(2, '0');
+    return '闹钟 $hh:$mm ${_alarmEnabled ? '开' : '关'}';
+  }
+
+  void _activateAlarmRow(int row) {
+    if (row == 0) {
+      if (_alarmHour == null || _alarmMinute == null) {
+        _push(const AlarmEdit());
+      } else {
+        _alarmEnabled = !_alarmEnabled;
+        _alarmFiredOn = null;
+        notifyListeners();
+      }
+    } else {
+      _push(const AlarmEdit());
+    }
+  }
+
+  void _saveAlarm(String digits) {
+    if (!_alarmDigitsValid(digits)) return;
+    _alarmHour = int.parse(digits.substring(0, 2));
+    _alarmMinute = int.parse(digits.substring(2));
+    _alarmEnabled = true;
+    _alarmFiredOn = null;
+    _pop();
+  }
+
+  // ---- 计算器 ----
+
+  int? _singleDigit(NokiaKey key) => switch (key) {
+        NokiaKey.k0 => 0,
+        NokiaKey.k1 => 1,
+        NokiaKey.k2 => 2,
+        NokiaKey.k3 => 3,
+        NokiaKey.k4 => 4,
+        NokiaKey.k5 => 5,
+        NokiaKey.k6 => 6,
+        NokiaKey.k7 => 7,
+        NokiaKey.k8 => 8,
+        NokiaKey.k9 => 9,
+        _ => null,
+      };
+
+  void _calculatorKey(NokiaKey key) {
+    final digitValue = _singleDigit(key);
+    if (digitValue != null) {
+      _calculator.digit(digitValue);
+    } else if (key == NokiaKey.star) {
+      _calculator.cycleOperator();
+    } else if (key == NokiaKey.hash) {
+      _calculator.decimal();
+    } else {
+      return;
+    }
+    notifyListeners();
+  }
+
+  // ---- 抖音 ----
+
+  void _douyinAction(WebAction action) {
+    final current = state;
+    if (current is! DouyinOpen) return;
+    _replaceTop(current.withAction(action));
+  }
+
+  void _douyinKey(NokiaKey key) {
+    switch (key) {
+      case NokiaKey.k2:
+      case NokiaKey.k4:
+        _douyinAction(WebAction.prev);
+      case NokiaKey.k8:
+      case NokiaKey.k6:
+        _douyinAction(WebAction.next);
+      case NokiaKey.k5:
+        _douyinAction(WebAction.like);
+      case NokiaKey.k0:
+        _douyinAction(WebAction.togglePlay);
+      case NokiaKey.star:
+        _douyinAction(WebAction.refresh);
+      default:
+        break;
+    }
+  }
 
   // ---- 贪吃蛇 ----
 
@@ -733,6 +1472,10 @@ class PhoneController extends ChangeNotifier {
   void _send() {
     _input.commitPending();
     _t9Timer?.cancel();
+    final text = _input.text;
+    if (text.isNotEmpty) {
+      _sent.insert(0, SentMessage(text: text, time: _now()));
+    }
     _push(const MessageSent());
   }
 
@@ -740,14 +1483,17 @@ class PhoneController extends ChangeNotifier {
     switch (node) {
       case SubMenuNode(:final children):
         _push(MenuOpen(items: children));
-      case ActionNode(:final action, :final label):
+      case ActionNode(:final action):
         switch (action) {
           case MenuAction.compose:
             _input.clear();
             _push(const Compose());
 
           case MenuAction.inbox:
-            _push(const SmsView());
+            _push(const SmsListOpen());
+
+          case MenuAction.sent:
+            _push(const SentListOpen());
 
           case MenuAction.nokiaTune:
             _composer.load(nokiaTune());
@@ -766,8 +1512,21 @@ class PhoneController extends ChangeNotifier {
             unawaited(openContacts());
 
           case MenuAction.callLog:
+            _push(const CallLogOpen());
+
           case MenuAction.settings:
-            _push(NotImplemented(label));
+            _push(const SettingsOpen());
+
+          case MenuAction.calculator:
+            _calculator.clear();
+            _push(const CalculatorOpen());
+
+          case MenuAction.stopwatch:
+            _stopStopwatch();
+            _push(const StopwatchOpen());
+
+          case MenuAction.alarm:
+            _push(const AlarmOpen());
         }
     }
   }
@@ -787,13 +1546,50 @@ class PhoneController extends ChangeNotifier {
         selected: names.isEmpty ? 0 : index.clamp(0, names.length - 1),
       );
 
-  int _clampScroll(int value) => value.clamp(0, inboxBody.length - 1);
+  String _formatTwo(int value) => value.toString().padLeft(2, '0');
 
-  /// `mm:ss`。通话计时和通话结束都用它。
+  /// `HH:MM`。
+  String _formatHm(DateTime time) =>
+      '${_formatTwo(time.hour)}:${_formatTwo(time.minute)}';
+
+  /// `MM-dd HH:MM`，通话记录详情用。
+  String _formatStamp(DateTime time) =>
+      '${_formatTwo(time.month)}-${_formatTwo(time.day)} ${_formatHm(time)}';
+
+  static const _weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+
+  /// `12月22日 周二`。
+  String _formatDate(DateTime time) =>
+      '${time.month}月${time.day}日 周${_weekdays[time.weekday - 1]}';
+
+  /// `mm:ss`。通话计时、通话结束、通话记录都用它。
   String _formatDuration(int seconds) {
     final minutes = (seconds ~/ 60).toString().padLeft(2, '0');
     final rest = (seconds % 60).toString().padLeft(2, '0');
     return '$minutes:$rest';
+  }
+
+  /// `mm:ss.cc`，秒表用。
+  String _formatStopwatch(Duration elapsed) {
+    final totalMs = elapsed.inMilliseconds;
+    final minutes = (totalMs ~/ 60000).toString().padLeft(2, '0');
+    final seconds = ((totalMs ~/ 1000) % 60).toString().padLeft(2, '0');
+    final centis = ((totalMs % 1000) ~/ 10).toString().padLeft(2, '0');
+    return '$minutes:$seconds.$centis';
+  }
+
+  /// 已发送列表里一行预览：正文折行后的第一行。
+  String _sentPreview(String text) {
+    final lines = wrapForLcd(text, columns: lcdColumns);
+    return lines.isEmpty ? '' : lines.first;
+  }
+
+  /// 通话记录一行：`名字 来电`，名字太长时截断，后缀保留。
+  String _callLogLine(CallEntry entry) {
+    const suffixWidth = 2.5; // 空格 + 两个字的后缀
+    final label =
+        fitToWidth(entry.label, columns: lcdColumns - suffixWidth);
+    return '$label ${entry.kindLabel}';
   }
 
   /// 编辑器的正文行。超屏时编辑看结尾（刚敲的在最后），播放看开头（旋律从头走）。
@@ -815,8 +1611,8 @@ class PhoneController extends ChangeNotifier {
 
   /// 以 [selected] 为中心，从 [all] 里开一个最多 [maxLcdLines] 行的窗口。
   ///
-  /// 主菜单和通讯录都可能超一屏——通讯录动辄几百条，主菜单加到第 6 项就满了。
-  /// 开窗口后选中项永远可见，行号换算成窗口内的相对位置。
+  /// 菜单、通讯录、通话记录都可能超一屏——开窗口后选中项永远可见，
+  /// 行号换算成窗口内的相对位置。
   ({List<String> lines, int highlighted}) _windowed(
     List<String> all,
     int selected,
@@ -840,7 +1636,7 @@ class PhoneController extends ChangeNotifier {
       highlightedLine: window.highlighted,
       softLeft: '选择',
       softRight: '退出',
-      showEnvelope: _hasUnread,
+      showEnvelope: hasUnread,
     );
   }
 
@@ -878,15 +1674,36 @@ class PhoneController extends ChangeNotifier {
   }
 
   /// 把当前状态映射成 LCD 上要画的东西。
-  LcdContent get content {
+  LcdContent get content => _rawContent().withContrast(settings.contrast);
+
+  LcdContent _rawContent() {
+    if (state is Standby && _screensaver) {
+      return LcdContent(
+        grid: clockGrid(_now()),
+        showStatusBar: false,
+        showEnvelope: false,
+      );
+    }
+
     switch (state) {
       case Standby():
+        final now = _now();
         return LcdContent(
-          lines: const ['中国移动'],
+          lines: ['中国移动', '', _formatHm(now), _formatDate(now)],
           softLeft: '功能表',
           // 电话簿要等通讯录，先给个标签让待机画面不缺角。
           softRight: '电话簿',
-          showEnvelope: _hasUnread,
+          showEnvelope: hasUnread,
+        );
+
+      case HomeOpen(:final selected):
+        return LcdContent(
+          homeItems: homeApps,
+          homeSelected: selected,
+          softLeft: '打开',
+          softRight: '返回',
+          showEnvelope: hasUnread,
+          capsLabel: _formatHm(_now()),
         );
 
       case SmsNotification():
@@ -897,11 +1714,49 @@ class PhoneController extends ChangeNotifier {
           showEnvelope: true,
         );
 
-      case SmsView(:final scroll):
+      case SmsListOpen(:final selected):
+        if (_inbox.isEmpty) {
+          return const LcdContent(lines: ['收件箱为空'], softRight: '返回');
+        }
+        final labels = [
+          for (final m in _inbox)
+            '${m.read ? '  ' : '新 '}${m.sender} ${_formatHm(m.time)}',
+        ];
+        final window = _windowed(labels, selected);
         return LcdContent(
-          lines: inboxBody.skip(scroll).take(maxLcdLines).toList(),
+          lines: window.lines,
+          highlightedLine: window.highlighted,
+          softLeft: '阅读',
+          softRight: '返回',
+          showEnvelope: hasUnread,
+        );
+
+      case SentListOpen(:final selected):
+        if (_sent.isEmpty) {
+          return LcdContent(
+            lines: const ['已发送为空'],
+            softRight: '返回',
+            showEnvelope: hasUnread,
+          );
+        }
+        final labels = [for (final m in _sent) _sentPreview(m.text)];
+        final window = _windowed(labels, selected);
+        return LcdContent(
+          lines: window.lines,
+          highlightedLine: window.highlighted,
+          softLeft: '查看',
+          softRight: '返回',
+          showEnvelope: hasUnread,
+        );
+
+      case SmsView(:final scroll):
+        final view = state as SmsView;
+        final lines = _linesForSms(view);
+        return LcdContent(
+          lines: lines.skip(scroll).take(maxLcdLines).toList(),
           softLeft: scroll > 0 ? '上翻' : '',
           softRight: '返回',
+          showEnvelope: hasUnread,
         );
 
       case MenuOpen(:final items, :final selected):
@@ -915,7 +1770,7 @@ class PhoneController extends ChangeNotifier {
               .toList(),
           softLeft: '发送',
           softRight: '清除',
-          showEnvelope: _hasUnread,
+          showEnvelope: hasUnread,
           capsLabel: _input.isUpperCase ? 'ABC' : 'abc',
         );
 
@@ -924,7 +1779,7 @@ class PhoneController extends ChangeNotifier {
           lines: _composerLines(),
           softLeft: playing ? '停止' : '播放',
           softRight: '清除',
-          showEnvelope: _hasUnread,
+          showEnvelope: hasUnread,
           // 八度是编辑器里唯一不在正文里体现的状态——正文的每个
           // `8#6` 只写了时值与音高，八度藏在状态栏。
           capsLabel: 'o${_composer.octave}',
@@ -968,7 +1823,7 @@ class PhoneController extends ChangeNotifier {
           // 号码为空时没有可拨的东西，左软键就不给动作。
           softLeft: number.isEmpty ? '' : '呼叫',
           softRight: number.isEmpty ? '返回' : '清除',
-          showEnvelope: _hasUnread,
+          showEnvelope: hasUnread,
         );
 
       case Calling(:final number):
@@ -979,6 +1834,141 @@ class PhoneController extends ChangeNotifier {
             ...wrapForLcd(number, columns: lcdColumns).take(2),
           ],
           softRight: '挂断',
+        );
+
+      case CallLogOpen(:final selected):
+        if (_callLog.isEmpty) {
+          return const LcdContent(lines: ['暂无通话记录'], softRight: '返回');
+        }
+        final labels = [for (final entry in _callLog) _callLogLine(entry)];
+        final window = _windowed(labels, selected);
+        return LcdContent(
+          lines: window.lines,
+          highlightedLine: window.highlighted,
+          softLeft: '查看',
+          softRight: '返回',
+        );
+
+      case CallLogDetail(:final index):
+        if (index < 0 || index >= _callLog.length) {
+          return const LcdContent(lines: ['记录已失效'], softRight: '返回');
+        }
+        final entry = _callLog[index];
+        final nameLines =
+            wrapForLcd(entry.label, columns: lcdColumns).take(2).toList();
+        return LcdContent(
+          lines: [
+            ...nameLines,
+            if (entry.number != null && entry.number != entry.label)
+              fitToWidth(entry.number!, columns: lcdColumns),
+            '${entry.kindLabel} ${_formatDuration(entry.seconds)}',
+            _formatStamp(entry.time),
+          ],
+          softLeft: entry.number != null ? '重拨' : '回拨',
+          softRight: '返回',
+        );
+
+      case SettingsOpen(:final selected):
+        final labels = _settingsLabels();
+        final window = _windowed(labels, selected);
+        return LcdContent(
+          lines: window.lines,
+          highlightedLine: window.highlighted,
+          softLeft: '修改',
+          softRight: '返回',
+          showEnvelope: hasUnread,
+        );
+
+      case RingtoneSelectOpen(:final selected):
+        final labels = [for (final ringtone in ringtones) ringtone.name];
+        final window = _windowed(labels, selected);
+        return LcdContent(
+          lines: window.lines,
+          highlightedLine: window.highlighted,
+          softLeft: '选择',
+          softRight: '返回',
+          showEnvelope: hasUnread,
+        );
+
+      case AboutOpen():
+        return LcdContent(
+          lines: [
+            '关于手机',
+            '',
+            '诺基亚按键机',
+            '开源练手项目',
+            if (_version.isNotEmpty) 'v$_version',
+          ],
+          softRight: '返回',
+          showEnvelope: hasUnread,
+        );
+
+      case CalculatorOpen():
+        return LcdContent(
+          lines: [_calculator.expression, _calculator.display],
+          softLeft: '等于',
+          softRight: _calculator.isPristine ? '返回' : '清除',
+          showEnvelope: hasUnread,
+        );
+
+      case StopwatchOpen():
+        final elapsed = stopwatchElapsed;
+        final pristine = !stopwatchRunning && elapsed == Duration.zero;
+        return LcdContent(
+          lines: ['秒表', '', _formatStopwatch(elapsed)],
+          softLeft: stopwatchRunning
+              ? '停止'
+              : (elapsed == Duration.zero ? '开始' : '继续'),
+          softRight: pristine ? '返回' : '复位',
+          showEnvelope: hasUnread,
+        );
+
+      case AlarmOpen(:final selected):
+        final labels = [_alarmSummary(), '修改时间'];
+        final window = _windowed(labels, selected);
+        return LcdContent(
+          lines: window.lines,
+          highlightedLine: window.highlighted,
+          softLeft: '选择',
+          softRight: '返回',
+          showEnvelope: hasUnread,
+        );
+
+      case AlarmEdit(:final digits):
+        final valid = _alarmDigitsValid(digits);
+        return LcdContent(
+          lines: [
+            '设置闹钟',
+            '',
+            digits.isEmpty ? '输入时间' : _alarmPretty(digits),
+            if (digits.length == 4 && !valid) '时间无效',
+          ],
+          softLeft: valid ? '保存' : '',
+          softRight: digits.isEmpty ? '返回' : '清除',
+          showEnvelope: hasUnread,
+        );
+
+      case AlarmRinging(:final hour, :final minute):
+        return LcdContent(
+          lines: [
+            '闹钟',
+            '',
+            '${_formatTwo(hour)}:${_formatTwo(minute)}',
+            '时间到了',
+          ],
+          softLeft: '停止',
+          softRight: '稍后',
+        );
+
+      case DouyinOpen(:final actionToken, :final action):
+        return LcdContent(
+          webUrl: 'https://www.douyin.com/',
+          webActionToken: actionToken,
+          webAction: action,
+          softLeft: '点赞',
+          softRight: '退出',
+          showEnvelope: hasUnread,
+          capsLabel: '2/8翻页',
         );
 
       case SnakeOpen():
@@ -1000,7 +1990,7 @@ class PhoneController extends ChangeNotifier {
         return LcdContent(
           lines: const ['信息已发送'],
           softRight: '返回',
-          showEnvelope: _hasUnread,
+          showEnvelope: hasUnread,
         );
 
       case NotImplemented(:final title):
@@ -1012,8 +2002,21 @@ class PhoneController extends ChangeNotifier {
             if (_version.isNotEmpty) 'v$_version',
           ],
           softRight: '返回',
-          showEnvelope: _hasUnread,
+          showEnvelope: hasUnread,
         );
     }
   }
+}
+
+/// 正在进行的那通电话是谁、什么方向。
+class _ActiveCall {
+  const _ActiveCall({
+    required this.label,
+    required this.number,
+    required this.kind,
+  });
+
+  final String label;
+  final String? number;
+  final CallKind kind;
 }

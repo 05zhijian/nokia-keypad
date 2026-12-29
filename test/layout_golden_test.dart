@@ -5,11 +5,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nokia/audio/nokia_tune.dart';
 import 'package:nokia/game/snake_game.dart';
+import 'package:nokia/model/home_app.dart';
 import 'package:nokia/state/phone_state.dart';
 import 'package:nokia/theme/nokia_colors.dart';
 import 'package:nokia/theme/nokia_font.dart';
 import 'package:nokia/theme/nokia_metrics.dart';
 import 'package:nokia/utils/lcd_text.dart';
+import 'package:nokia/utils/pixel_font.dart';
 import 'package:nokia/widgets/key_cap.dart';
 import 'package:nokia/widgets/phone_body.dart';
 
@@ -259,6 +261,34 @@ void main() {
         capsLabel: '分7',
       ),
       'goldens/phone_snake.png',
+    );
+  });
+
+  testWidgets('点阵图标桌面：九宫格与反白选中', (tester) async {
+    // 「轻量手机系统」的主屏幕：3×3 点阵图标，选中项反白。
+    // 快照盯的是九个图标都画得出来、标签放得下、反白块不压到相邻格。
+    await pumpScreen(
+      tester,
+      const LcdContent(
+        homeItems: homeApps,
+        homeSelected: 3, // 抖音
+        softLeft: '打开',
+        softRight: '返回',
+        capsLabel: '14:32',
+      ),
+      'goldens/phone_home.png',
+    );
+  });
+
+  testWidgets('屏保大时钟：点阵数字、无状态栏', (tester) async {
+    // 屏保是唯一一个「没有状态栏、没有软键」的全屏点阵画面。
+    await pumpScreen(
+      tester,
+      LcdContent(
+        grid: clockGrid(DateTime(2026, 12, 22, 14, 32)),
+        showStatusBar: false,
+      ),
+      'goldens/phone_clock.png',
     );
   });
 

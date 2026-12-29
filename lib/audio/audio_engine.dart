@@ -28,6 +28,9 @@ class NokiaAudio {
 
   bool _ready = false;
 
+  /// 设置里的「按键音」开关。由控制器同步过来。
+  bool keyTonesEnabled = true;
+
   bool get isReady => _ready;
 
   /// 启动时只预载 12 个按键音——它们必须零延迟。
@@ -57,6 +60,7 @@ class NokiaAudio {
 
   /// 按键音。软键 / 导航键 / 通话键本来就不发声，静默返回。
   void playKey(NokiaKey key) {
+    if (!keyTonesEnabled) return;
     final source = _dtmf[key];
     if (source != null) unawaited(SoLoud.instance.play(source));
   }

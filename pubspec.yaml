@@ -18,7 +18,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # of the product and file versions while build-number is used as the build suffix.
 # 版本号规则：次版本号 = 开发阶段号，补丁号 = 该阶段内的修订轮次，
 # 构建号 = 只增不减的序号。手机「功能表 → 设置」里能看到，用来分辨装的是哪个包。
-version: 1.9.0+12
+version: 1.10.0+13
 
 environment:
   sdk: ^3.8.1
@@ -42,6 +42,8 @@ dependencies:
   wakelock_plus: ^1.4.0
   vibration: ^3.1.8
   flutter_contacts: ^2.1.0
+  # 抖音网页版：屏幕里嵌一个 WebView，用下面那排按键注入 JS 来刷。
+  webview_flutter: ^4.9.0
 
 dev_dependencies:
   flutter_test:

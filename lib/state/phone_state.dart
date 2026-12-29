@@ -1,15 +1,20 @@
 import '../contacts/contacts_source.dart';
+import '../model/home_app.dart';
 
 /// 菜单项能触发的动作。
 enum MenuAction {
   compose,
   inbox,
+  sent,
   callLog,
   nokiaTune,
   blankRingtone,
   snake,
   settings,
   fakeCall,
+  calculator,
+  stopwatch,
+  alarm,
 }
 
 /// 菜单树的一个节点：要么展开成子菜单，要么进一个功能屏。
@@ -33,24 +38,49 @@ class ActionNode extends MenuNode {
   final MenuAction action;
 }
 
-/// 主菜单树。
+/// 「信息」子菜单。
+const messagesMenu = <MenuNode>[
+  ActionNode('写信息', MenuAction.compose),
+  ActionNode('收件箱', MenuAction.inbox),
+  ActionNode('已发送', MenuAction.sent),
+];
+
+/// 「铃声」子菜单。
+const ringtoneMenu = <MenuNode>[
+  // 分成两条路：预置的那段能一键听到，也不用先删掉才能自己编。
+  ActionNode('诺基亚铃声', MenuAction.nokiaTune),
+  ActionNode('自己编', MenuAction.blankRingtone),
+];
+
+/// 「工具」子菜单。
+const toolsMenu = <MenuNode>[
+  ActionNode('计算器', MenuAction.calculator),
+  ActionNode('秒表', MenuAction.stopwatch),
+  ActionNode('闹钟', MenuAction.alarm),
+];
+
+/// 旧的完整列表菜单。
 ///
-/// 真实的 3310 主菜单是图标网格，但图标在单色点阵上要逐个手绘，收益不划算；
-/// 这里用**反白高亮列表**——同样是诺基亚的视觉语言（S30/S40 都用这种），
-/// 在低分辨率下比硬塞图标可读得多。
+/// 现在的主入口是点阵图标桌面（[HomeOpen]），这份菜单保留下来给版式快照
+/// 当「反白列表」的样本，也方便以后加一个「全部应用」的列表视图。
 const rootMenu = <MenuNode>[
   SubMenuNode('信息', [
     ActionNode('写信息', MenuAction.compose),
     ActionNode('收件箱', MenuAction.inbox),
+    ActionNode('已发送', MenuAction.sent),
   ]),
   ActionNode('通话记录', MenuAction.callLog),
   SubMenuNode('铃声编辑器', [
-    // 分成两条路：预置的那段能一键听到，也不用先删掉才能自己编。
     ActionNode('诺基亚铃声', MenuAction.nokiaTune),
     ActionNode('自己编', MenuAction.blankRingtone),
   ]),
   ActionNode('设置', MenuAction.settings),
   ActionNode('假来电', MenuAction.fakeCall),
+  SubMenuNode('工具', [
+    ActionNode('计算器', MenuAction.calculator),
+    ActionNode('秒表', MenuAction.stopwatch),
+    ActionNode('闹钟', MenuAction.alarm),
+  ]),
   ActionNode('贪吃蛇', MenuAction.snake),
 ];
 
@@ -68,15 +98,23 @@ const maxLcdLines = 6;
 
 /// 手机界面当前所处的屏。
 ///
-/// 诺基亚的交互是严格层级的：待机 → 主菜单 → 子项 → 功能屏，右软键逐级退回。
+/// 诺基亚的交互是严格层级的：待机 → 桌面 → 应用，右软键逐级退回。
 /// 这个层级直接建模成 [PhoneController] 里的一个栈。
 sealed class PhoneUiState {
   const PhoneUiState();
 }
 
-/// 待机。真实待机画面只有运营商名和两个软键标签。
+/// 待机。待机画面显示运营商、时间、日期和两个软键标签。
 class Standby extends PhoneUiState {
   const Standby();
+}
+
+/// 点阵图标桌面——这台小手机的「主屏幕」。
+class HomeOpen extends PhoneUiState {
+  const HomeOpen({this.selected = 0});
+
+  /// 反白选中的图标下标。
+  final int selected;
 }
 
 /// 新短信通知——参考图拍的正是这一屏。
@@ -86,14 +124,36 @@ class SmsNotification extends PhoneUiState {
 
 /// 读短信。[scroll] 是顶部被翻过去的行数，诺基亚是按屏翻不是平滑滚动。
 class SmsView extends PhoneUiState {
-  const SmsView({this.scroll = 0});
+  const SmsView({
+    this.scroll = 0,
+    this.messageIndex = 0,
+    this.sent = false,
+  });
 
   final int scroll;
+
+  /// 在收件箱 / 已发送里的下标。
+  final int messageIndex;
+
+  /// 为真时读的是「已发送」，否则是收件箱。
+  final bool sent;
+}
+
+/// 收件箱列表。
+class SmsListOpen extends PhoneUiState {
+  const SmsListOpen({this.selected = 0});
+
+  final int selected;
+}
+
+/// 已发送列表。
+class SentListOpen extends PhoneUiState {
+  const SentListOpen({this.selected = 0});
+
+  final int selected;
 }
 
 /// 菜单。[items] 是当前这一级的节点，[selected] 是反白的那一项。
-///
-/// 用「列表」而不是「枚举」是因为菜单是树：信息底下还挂着写信息和收件箱。
 class MenuOpen extends PhoneUiState {
   const MenuOpen({required this.items, this.selected = 0});
 
@@ -126,9 +186,6 @@ class IncomingCall extends PhoneUiState {
 }
 
 /// 通讯录。
-///
-/// 加载中 / 被拒授权 / 读取失败 / 读到了但是空的——这几种都要显示不同的提示，
-/// 所以状态和名字一起放在这里，而不是另开几个屏。
 class ContactsOpen extends PhoneUiState {
   const ContactsOpen({
     this.status = ContactsStatus.loading,
@@ -169,6 +226,94 @@ class Calling extends PhoneUiState {
   final String number;
 }
 
+/// 通话记录列表。
+class CallLogOpen extends PhoneUiState {
+  const CallLogOpen({this.selected = 0});
+
+  final int selected;
+}
+
+/// 一条通话记录的详情。
+class CallLogDetail extends PhoneUiState {
+  const CallLogDetail({required this.index});
+
+  final int index;
+}
+
+/// 设置列表。
+class SettingsOpen extends PhoneUiState {
+  const SettingsOpen({this.selected = 0});
+
+  final int selected;
+}
+
+/// 选择来电铃声。
+class RingtoneSelectOpen extends PhoneUiState {
+  const RingtoneSelectOpen({this.selected = 0});
+
+  final int selected;
+}
+
+/// 关于手机。
+class AboutOpen extends PhoneUiState {
+  const AboutOpen();
+}
+
+/// 计算器。
+class CalculatorOpen extends PhoneUiState {
+  const CalculatorOpen();
+}
+
+/// 秒表。
+class StopwatchOpen extends PhoneUiState {
+  const StopwatchOpen();
+}
+
+/// 闹钟设置。[selected] 0 = 闹钟开关项，1 = 修改时间。
+class AlarmOpen extends PhoneUiState {
+  const AlarmOpen({this.selected = 0});
+
+  final int selected;
+}
+
+/// 输入闹钟时间。[digits] 是已敲进去的 0-4 位数字（HHMM）。
+class AlarmEdit extends PhoneUiState {
+  const AlarmEdit({this.digits = ''});
+
+  final String digits;
+}
+
+/// 闹钟正在响。
+class AlarmRinging extends PhoneUiState {
+  const AlarmRinging({required this.hour, required this.minute});
+
+  final int hour;
+  final int minute;
+}
+
+/// 抖音页面上能由按键触发的动作。
+///
+/// 键盘（导航键 / 数字键）不能直接点网页，控制器把按键翻译成这些动作，
+/// WebView 那一层再执行对应的 JS：滚动一屏、双击点赞、点一下暂停。
+enum WebAction { none, refresh, next, prev, like, togglePlay }
+
+/// 抖音（网页版）。
+class DouyinOpen extends PhoneUiState {
+  const DouyinOpen({
+    this.actionToken = 0,
+    this.action = WebAction.none,
+  });
+
+  /// 每次自增都让 WebView 执行一次 [action]。
+  final int actionToken;
+  final WebAction action;
+
+  DouyinOpen withAction(WebAction next) => DouyinOpen(
+        actionToken: actionToken + 1,
+        action: next,
+      );
+}
+
 /// 贪吃蛇。游戏本身的状态在 [PhoneController] 里，这一屏只是个标记。
 class SnakeOpen extends PhoneUiState {
   const SnakeOpen();
@@ -191,14 +336,21 @@ class LcdContent {
     this.softRight = '',
     this.showEnvelope = false,
     this.capsLabel,
+    this.contrast = 5,
+    this.showStatusBar = true,
+    this.homeItems,
+    this.homeSelected,
+    this.webUrl,
+    this.webActionToken = 0,
+    this.webAction = WebAction.none,
   });
 
   final List<String> lines;
 
-  /// 点阵内容（贪吃蛇）。给了这个就画点阵，忽略 [lines]。
+  /// 点阵内容（贪吃蛇、屏保时钟、开机 logo）。给了这个就画点阵，忽略 [lines]。
   final LcdGrid? grid;
 
-  /// 反白显示的行号（主菜单、通讯录用）。
+  /// 反白显示的行号（菜单、通讯录等）。
   final int? highlightedLine;
 
   final String softLeft;
@@ -209,6 +361,42 @@ class LcdContent {
 
   /// 状态栏左上角的小字提示（`ABC` / `abc` / 游戏分数）。只在需要时出现。
   final String? capsLabel;
+
+  /// LCD 对比度 1-5。5 是默认的墨色，数值越小墨色越淡。
+  final int contrast;
+
+  /// 是否显示状态栏。屏保和开机画面会把它藏起来。
+  final bool showStatusBar;
+
+  /// 桌面图标（[HomeOpen] 时非空）。
+  final List<HomeItem>? homeItems;
+  final int? homeSelected;
+
+  /// 内嵌网页地址（抖音）。非空时正文区换成 WebView。
+  final String? webUrl;
+  final int webActionToken;
+  final WebAction webAction;
+
+  /// 只改对比度，其余字段原样拷贝。
+  LcdContent withContrast(int value) {
+    if (value == contrast) return this;
+    return LcdContent(
+      lines: lines,
+      grid: grid,
+      highlightedLine: highlightedLine,
+      softLeft: softLeft,
+      softRight: softRight,
+      showEnvelope: showEnvelope,
+      capsLabel: capsLabel,
+      contrast: value,
+      showStatusBar: showStatusBar,
+      homeItems: homeItems,
+      homeSelected: homeSelected,
+      webUrl: webUrl,
+      webActionToken: webActionToken,
+      webAction: webAction,
+    );
+  }
 }
 
 /// 一块单色点阵。
@@ -219,6 +407,7 @@ class LcdGrid {
     required this.columns,
     required this.rows,
     required this.cells,
+    this.framed = true,
   });
 
   final int columns;
@@ -226,6 +415,10 @@ class LcdGrid {
 
   /// 行优先，每格是否点亮。
   final List<bool> cells;
+
+  /// 是否在点阵外画一圈边框。贪吃蛇有边框（撞墙就死有视觉依据），
+  /// 屏保时钟和开机 logo 不需要。
+  final bool framed;
 
   bool at(int x, int y) => cells[y * columns + x];
 }

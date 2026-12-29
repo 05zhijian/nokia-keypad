@@ -100,3 +100,18 @@ List<String> wrapTokensForLcd(
 
 double _widthOf(String text) =>
     text.split('').fold(0.0, (sum, char) => sum + emWidthOf(char));
+
+/// 把文本截到 [columns] 字宽以内（不折行、不加省略号）。
+///
+/// 列表行需要「名字 + 后缀」拼在一行时用它：名字可能很长，后缀不能丢。
+String fitToWidth(String text, {required double columns}) {
+  var width = 0.0;
+  final out = StringBuffer();
+  for (final char in text.split('')) {
+    final w = emWidthOf(char);
+    if (width + w > columns) break;
+    out.write(char);
+    width += w;
+  }
+  return out.toString();
+}

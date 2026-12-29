@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nokia/audio/nokia_tune.dart';
 import 'package:nokia/contacts/contacts_source.dart';
 import 'package:nokia/game/snake_game.dart';
+import 'package:nokia/model/home_app.dart';
 import 'package:nokia/model/navi.dart';
 import 'package:nokia/model/nokia_key.dart';
 import 'package:nokia/model/note_token.dart';
@@ -24,16 +25,30 @@ void main() {
     c.softRight(); // 返回
   }
 
-  /// 进入主菜单顶层。
-  void goRootMenu() {
+  /// 进入点阵图标桌面。
+  void goHome() {
     goStandby();
     c.softLeft(); // 功能表
   }
 
+  /// 在桌面上走到某个图标并打开它（3 列九宫格）。
+  void openApp(PhoneController controller, HomeIcon icon) {
+    final index = homeApps.indexWhere((item) => item.icon == icon);
+    final row = index ~/ 3;
+    final col = index % 3;
+    for (var i = 0; i < row; i++) {
+      controller.navi(NaviDirection.down);
+    }
+    for (var i = 0; i < col; i++) {
+      controller.navi(NaviDirection.right);
+    }
+    controller.navi(NaviDirection.select);
+  }
+
   /// 进入「信息」子菜单。
   void goMessagesMenu() {
-    goRootMenu();
-    c.navi(NaviDirection.select);
+    goHome();
+    openApp(c, HomeIcon.messages);
   }
 
   /// 进入「写信息」编辑屏。
@@ -42,12 +57,10 @@ void main() {
     c.navi(NaviDirection.select);
   }
 
-  /// 进入「铃声编辑器」子菜单（顶层第 3 项）。
+  /// 进入「铃声」子菜单。
   void goRingtoneMenu() {
-    goRootMenu();
-    c.navi(NaviDirection.down);
-    c.navi(NaviDirection.down);
-    c.navi(NaviDirection.select);
+    goHome();
+    openApp(c, HomeIcon.ringtone);
   }
 
   /// 进入预置的诺基亚铃声。
@@ -117,46 +130,62 @@ void main() {
       expect(c.content.softRight, '电话簿');
     });
 
-    test('左软键进主菜单，默认选中第一项', () {
-      goRootMenu();
-      expect(c.state, isA<MenuOpen>());
-      expect(c.content.highlightedLine, 0);
-      // 菜单现在有 6 项，一屏放不下 5 行以上，所以只画以选中项为中心的窗口。
-      expect(c.content.lines.first, '信息');
-      expect(c.content.lines, hasLength(maxLcdLines));
+    test('左软键进点阵桌面，默认选中第一个图标', () {
+      goHome();
+      expect(c.state, isA<HomeOpen>());
+      expect(c.content.homeSelected, 0);
+      expect(c.content.homeItems, hasLength(9));
+      expect(c.content.homeItems!.first.label, '电话');
+      expect(c.content.softLeft, '打开');
     });
 
-    test('往下滚能看到最后一项「贪吃蛇」', () {
-      goRootMenu();
-      final count = (c.state as MenuOpen).items.length;
-      for (var i = 0; i < count - 1; i++) {
-        c.navi(NaviDirection.down);
-      }
-      expect(c.content.lines.last, '贪吃蛇');
+    test('桌面九宫格：上下左右移动，到边绕回，且能选到抖音', () {
+      goHome();
+      // 往右两格到「通讯录」，再往右绕回「电话」
+      c.navi(NaviDirection.right);
+      c.navi(NaviDirection.right);
+      expect((c.state as HomeOpen).selected, 2);
+      c.navi(NaviDirection.right);
+      expect((c.state as HomeOpen).selected, 0);
+
+      // 从第一行往上绕到最后一行第一列
+      c.navi(NaviDirection.up);
+      expect((c.state as HomeOpen).selected, 6);
+      // 再往下回到第一行
+      c.navi(NaviDirection.down);
+      expect((c.state as HomeOpen).selected, 0);
+
+      // 往下到第二行第一列就是「抖音」
+      c.navi(NaviDirection.down);
+      expect((c.state as HomeOpen).selected, 3);
       expect(
-        c.content.lines[c.content.highlightedLine!],
-        '贪吃蛇',
-        reason: '反白的那一行必须就是选中项',
+        c.content.homeItems![(c.state as HomeOpen).selected].label,
+        '抖音',
       );
+    });
+
+    test('桌面右软键回到待机', () {
+      goHome();
+      c.softRight();
+      expect(c.state, isA<Standby>());
     });
 
     test('选中「信息」展开子菜单，而不是直接进功能屏', () {
       goMessagesMenu();
       final state = c.state;
       expect(state, isA<MenuOpen>());
-      expect(c.content.lines, ['写信息', '收件箱']);
+      expect(c.content.lines, ['写信息', '收件箱', '已发送']);
       expect(c.content.highlightedLine, 0);
     });
 
-    test('子菜单右软键退回上一层菜单', () {
+    test('子菜单右软键退回上一层——也就是桌面', () {
       goMessagesMenu();
       c.softRight();
-      expect(c.state, isA<MenuOpen>());
-      expect(c.content.lines.first, '信息', reason: '应当回到顶层菜单');
+      expect(c.state, isA<HomeOpen>());
     });
 
     test('导航键上下移动选中项，且首尾循环', () {
-      goRootMenu();
+      goMessagesMenu();
       final count = (c.state as MenuOpen).items.length;
 
       c.navi(NaviDirection.down);
@@ -173,27 +202,31 @@ void main() {
     test('子菜单的循环只在本级内绕，不会串到顶层', () {
       goMessagesMenu();
       c.navi(NaviDirection.up);
-      expect((c.state as MenuOpen).selected, 1, reason: '子菜单只有两项，往上应绕到第 2 项');
-      expect(c.content.lines, ['写信息', '收件箱']);
+      expect((c.state as MenuOpen).selected, 2, reason: '信息子菜单有三项，往上应绕到第 3 项');
+      expect(c.content.lines, ['写信息', '收件箱', '已发送']);
     });
 
-    test('选中未实现的功能进占位屏，并能返回', () {
-      goRootMenu();
-      c.navi(NaviDirection.down); // 移到「通话记录」
-      c.navi(NaviDirection.select);
+    test('桌面上的「通话记录」进真实列表，并能返回桌面', () {
+      goHome();
+      openApp(c, HomeIcon.callLog);
 
-      expect(c.state, isA<NotImplemented>());
-      expect(c.content.lines.first, '通话记录');
+      expect(c.state, isA<CallLogOpen>());
+      expect(c.content.lines.first, '暂无通话记录');
 
       c.softRight();
-      expect(c.state, isA<MenuOpen>());
+      expect(c.state, isA<HomeOpen>());
     });
 
-    test('占位屏带上版本号，方便分辨装的是哪个包', () {
+    test('「关于手机」带上版本号，方便分辨装的是哪个包', () {
       c.version = '1.4.0+4';
-      goRootMenu();
-      c.navi(NaviDirection.down);
+      goHome();
+      openApp(c, HomeIcon.settings);
+      for (var i = 0; i < 5; i++) {
+        c.navi(NaviDirection.down);
+      }
       c.navi(NaviDirection.select);
+
+      expect(c.state, isA<AboutOpen>());
       expect(c.content.lines, contains('v1.4.0+4'));
     });
   });
@@ -281,12 +314,13 @@ void main() {
       );
       addTearDown(controller.dispose);
 
-      // 走到编辑屏
+      // 走到编辑屏：短信通知 → 待机 → 桌面 → 信息 → 写信息
       controller.softLeft();
       controller.softRight();
       controller.softLeft();
+      controller.navi(NaviDirection.right); // 信息
       controller.navi(NaviDirection.select);
-      controller.navi(NaviDirection.select);
+      controller.navi(NaviDirection.select); // 写信息
       expect(controller.state, isA<Compose>());
 
       controller.digit(NokiaKey.k5);
@@ -577,11 +611,10 @@ void main() {
 
         controller.softLeft(); // 显示
         controller.softRight(); // 返回 → 待机
-        controller.softLeft(); // 功能表
-        for (var i = 0; i < 4; i++) {
-          controller.navi(NaviDirection.down);
-        }
-        controller.navi(NaviDirection.select);
+        controller.softLeft(); // 功能表 → 桌面
+        controller.navi(NaviDirection.right);
+        controller.navi(NaviDirection.right);
+        controller.navi(NaviDirection.select); // 通讯录
         await pumpEventQueue();
 
         expect(controller.state, isA<ContactsOpen>());
@@ -945,14 +978,13 @@ void main() {
   });
 
   group('贪吃蛇', () {
-    /// 从顶层菜单进游戏（贪吃蛇是最后一项）。
+    /// 从桌面进游戏（第二行第二列的「游戏」图标）。
     void enterSnake(PhoneController controller) {
       controller.softLeft(); // 显示（读完短信通知）
       controller.softRight(); // 返回 → 待机
-      controller.softLeft(); // 功能表
-      for (var i = 0; i < 5; i++) {
-        controller.navi(NaviDirection.down);
-      }
+      controller.softLeft(); // 功能表 → 桌面
+      controller.navi(NaviDirection.down);
+      controller.navi(NaviDirection.right);
       controller.navi(NaviDirection.select);
     }
 
@@ -1002,10 +1034,10 @@ void main() {
       expect(c.snake.direction, Direction.right);
     });
 
-    test('右软键退出，回到菜单', () {
+    test('右软键退出，回到桌面', () {
       enterSnake(c);
       c.softRight();
-      expect(c.state, isA<MenuOpen>());
+      expect(c.state, isA<HomeOpen>());
     });
 
     test('红键退出，直接回待机', () {
@@ -1044,7 +1076,7 @@ void main() {
       final frozen = List<Cell>.from(c.snake.snake);
       // 计时器若还在，这段时间足够它走好几步
       expect(c.snake.snake, frozen);
-      expect(c.state, isA<MenuOpen>());
+      expect(c.state, isA<HomeOpen>());
     });
   });
 
